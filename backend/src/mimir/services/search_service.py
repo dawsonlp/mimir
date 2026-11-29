@@ -255,6 +255,7 @@ async def fulltext_search(
     offset: int = 0,
     metadata_filters: dict[str, str | list[str]] | None = None,
     scope_artifact_id: UUID | None = None,
+    eligible_ids: set[UUID] | None = None,
 ) -> SearchResponse:
     """Full-text search using PostgreSQL FTS."""
     # Resolve scope if provided
@@ -284,6 +285,10 @@ async def fulltext_search(
         if scope_ids is not None:
             where_clause += _build_scope_filter(scope_ids, params)
 
+        if eligible_ids is not None:
+            where_clause += " AND id = ANY(%s::uuid[])"
+            params.append(list(eligible_ids))
+
         # Get count
         count_result = await conn.execute(
             f"SELECT COUNT(*) FROM {SCHEMA_NAME}.artifact {where_clause}",
@@ -305,7 +310,7 @@ async def fulltext_search(
                    ts_rank(search_vector, plainto_tsquery('english', %s)) as rank
             FROM {SCHEMA_NAME}.artifact
             {where_clause}
-            ORDER BY rank DESC
+            ORDER BY rank DESC, id
             LIMIT %s OFFSET %s
             """,
             select_params,
@@ -316,7 +321,9 @@ async def fulltext_search(
     for i, row in enumerate(rows):
         artifact = _row_to_artifact_response(row[:15])
         rank_score = float(row[15])
-        results.append(SearchResult(artifact=artifact, score=rank_score, rank=i + 1))
+        results.append(
+            SearchResult(artifact=artifact, score=rank_score, rank=offset + i + 1)
+        )
 
     return SearchResponse(results=results, total=total, query=query)
 
@@ -331,6 +338,7 @@ async def semantic_search(
     similarity_threshold: float = 0.0,
     metadata_filters: dict[str, str | list[str]] | None = None,
     scope_artifact_id: UUID | None = None,
+    eligible_ids: set[UUID] | None = None,
 ) -> SearchResponse:
     """Semantic search using vector similarity.
 
@@ -372,6 +380,10 @@ async def semantic_search(
             where_clause += _build_metadata_filter(metadata_filters, params).replace(
                 "metadata @>", "a.metadata @>"
             )
+
+        if eligible_ids is not None:
+            where_clause += " AND a.id = ANY(%s::uuid[])"
+            params.append(list(eligible_ids))
 
         # Scope filter (on artifact table, aliased as "a")
         if scope_ids is not None:
@@ -432,6 +444,7 @@ async def hybrid_search(
     semantic_weight: float = 0.5,
     metadata_filters: dict[str, str | list[str]] | None = None,
     scope_artifact_id: UUID | None = None,
+    eligible_ids: set[UUID] | None = None,
 ) -> SearchResponse:
     """Hybrid search using Reciprocal Rank Fusion (RRF).
 
@@ -447,6 +460,7 @@ async def hybrid_search(
         offset=0,
         metadata_filters=metadata_filters,
         scope_artifact_id=scope_artifact_id,
+        eligible_ids=eligible_ids,
     )
 
     # Get semantic results (pass filters through; no offset — RRF needs full ranked lists)
@@ -459,6 +473,7 @@ async def hybrid_search(
         offset=0,
         metadata_filters=metadata_filters,
         scope_artifact_id=scope_artifact_id,
+        eligible_ids=eligible_ids,
     )
 
     # Build rank maps
@@ -513,6 +528,7 @@ async def similar_artifacts(
     artifact_types: list[str] | None = None,
     metadata_filters: dict[str, str | list[str]] | None = None,
     scope_artifact_id: UUID | None = None,
+    eligible_ids: set[UUID] | None = None,
 ) -> SearchResponse:
     """Find artifacts similar to a given artifact using its embedding.
 
@@ -557,6 +573,7 @@ async def similar_artifacts(
         offset=0,
         metadata_filters=metadata_filters,
         scope_artifact_id=scope_artifact_id,
+        eligible_ids=eligible_ids,
     )
 
     # Filter out the source artifact, then apply offset/limit

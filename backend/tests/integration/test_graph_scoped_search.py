@@ -5,6 +5,7 @@ Tests the graph_scope parameter in POST /search and backward compatibility
 of scope_artifact_id via graph engine delegation.
 """
 
+import os
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,7 +21,7 @@ from httpx import AsyncClient
 async def async_client() -> AsyncClient:
     """HTTP client pointing at running API."""
     async with AsyncClient(
-        base_url="http://localhost:38000",
+        base_url=os.getenv("MIMIR_BASE_URL", "http://localhost:38000"),
         timeout=30.0,
     ) as client:
         yield client
@@ -107,6 +108,79 @@ async def search_graph(async_client: AsyncClient):
 @pytest.mark.asyncio
 class TestGraphScopedSearch:
     """Test graph_scope parameter in POST /search."""
+
+    async def test_only_supporting_passage_survives_pagination(
+        self, async_client: AsyncClient, search_graph
+    ):
+        headers = search_graph["headers"]
+
+        async def create(kind, content, **fields):
+            response = await async_client.post(
+                "/artifacts",
+                headers=headers,
+                json={"artifact_type": kind, "content": content, **fields},
+            )
+            response.raise_for_status()
+            return response.json()["id"]
+
+        first = "The archive opens on Monday."
+        second = "The archive opening on Friday was proposed."
+        notice = await create("document", f"{first}\n{second}")
+        passage = await create(
+            "chunk", first, parent_artifact_id=notice, start_offset=0, end_offset=28
+        )
+        proposal = await create(
+            "chunk",
+            second,
+            parent_artifact_id=notice,
+            start_offset=29,
+            end_offset=72,
+            title="Archive opening proposal",
+        )
+        decision = await create("decision", "Open on Monday.")
+        relation = await async_client.post(
+            "/relations",
+            headers=headers,
+            json={
+                "source_id": passage,
+                "target_id": decision,
+                "relation_type": "supports",
+            },
+        )
+        relation.raise_for_status()
+
+        async def page(**filters):
+            response = await async_client.post(
+                "/search",
+                headers=headers,
+                json={"query": "archive", "artifact_types": ["chunk"], **filters},
+            )
+            response.raise_for_status()
+            data = response.json()
+            return [r["artifact"]["id"] for r in data["results"]], data["total"]
+
+        assert await page(limit=2) == ([proposal, passage], 2)
+        scope = {
+            "root_artifact_id": decision,
+            "relation_types": ["supports"],
+            "direction": "incoming",
+            "max_depth": 1,
+        }
+        pages = [
+            await page(limit=limit, offset=offset, graph_scope=scope)
+            for limit, offset in [(1, 0), (2, 0), (1, 1)]
+        ]
+        assert pages == [([passage], 1), ([passage], 1), ([], 1)]
+        related = {
+            "related_to": decision,
+            "relation_type": "supports",
+            "relation_direction": "incoming",
+        }
+        assert await page(limit=1, **related) == ([passage], 1)
+        assert await page(limit=1, offset=1, **related) == ([], 1)
+        assert await page(limit=1, graph_scope=scope, **related) == ([passage], 1)
+        unrelated_scope = {**scope, "root_artifact_id": proposal}
+        assert await page(limit=1, graph_scope=unrelated_scope, **related) == ([], 0)
 
     async def test_graph_scope_fulltext(self, async_client: AsyncClient, search_graph):
         """graph_scope with text search should restrict results to graph neighbors."""

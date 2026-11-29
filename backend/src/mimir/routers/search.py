@@ -174,138 +174,6 @@ def _infer_search_strategy(request: UnifiedSearchRequest) -> SearchStrategy:
 
 
 # =============================================================================
-# Unified Endpoint Delegation Functions (Phase 3)
-# =============================================================================
-
-
-async def _execute_fulltext(
-    request: UnifiedSearchRequest, tenant_id: int
-) -> SearchResponse:
-    """Delegate unified request to fulltext search service function."""
-    fetch_limit = request.limit * 3 if request.related_to else request.limit
-
-    response = await search_service.fulltext_search(
-        tenant_id=tenant_id,
-        query=request.query,
-        artifact_types=request.artifact_types,
-        limit=fetch_limit,
-        offset=request.offset,
-        metadata_filters=request.metadata_filters,
-        scope_artifact_id=request.scope_artifact_id,
-    )
-
-    if request.related_to:
-        related_ids = await search_service.get_related_artifact_ids(
-            tenant_id,
-            request.related_to,
-            request.relation_type,
-            request.relation_direction,
-        )
-        filtered = search_service._filter_results_by_relation(
-            response.results, related_ids
-        )
-        return SearchResponse(
-            results=filtered[: request.limit],
-            total=len(filtered),
-            query=response.query,
-        )
-
-    return response
-
-
-async def _execute_semantic(
-    request: UnifiedSearchRequest, tenant_id: int
-) -> SearchResponse:
-    """Delegate unified request to semantic search service function."""
-    fetch_limit = request.limit * 3 if request.related_to else request.limit
-
-    response = await search_service.semantic_search(
-        tenant_id=tenant_id,
-        query_vector=request.query_vector,
-        embedding_type=request.embedding_type,
-        artifact_types=request.artifact_types,
-        limit=fetch_limit,
-        offset=request.offset,
-        similarity_threshold=request.similarity_threshold,
-        metadata_filters=request.metadata_filters,
-        scope_artifact_id=request.scope_artifact_id,
-    )
-
-    if request.related_to:
-        related_ids = await search_service.get_related_artifact_ids(
-            tenant_id,
-            request.related_to,
-            request.relation_type,
-            request.relation_direction,
-        )
-        filtered = search_service._filter_results_by_relation(
-            response.results, related_ids
-        )
-        return SearchResponse(
-            results=filtered[: request.limit],
-            total=len(filtered),
-            query=response.query,
-        )
-
-    return response
-
-
-async def _execute_hybrid(
-    request: UnifiedSearchRequest, tenant_id: int
-) -> SearchResponse:
-    """Delegate unified request to hybrid search service function."""
-    fetch_limit = request.limit * 3 if request.related_to else request.limit
-
-    response = await search_service.hybrid_search(
-        tenant_id=tenant_id,
-        query=request.query,
-        query_vector=request.query_vector,
-        embedding_type=request.embedding_type,
-        artifact_types=request.artifact_types,
-        limit=fetch_limit,
-        offset=request.offset,
-        rrf_k=request.rrf_k,
-        semantic_weight=request.semantic_weight,
-        metadata_filters=request.metadata_filters,
-        scope_artifact_id=request.scope_artifact_id,
-    )
-
-    if request.related_to:
-        related_ids = await search_service.get_related_artifact_ids(
-            tenant_id,
-            request.related_to,
-            request.relation_type,
-            request.relation_direction,
-        )
-        filtered = search_service._filter_results_by_relation(
-            response.results, related_ids
-        )
-        return SearchResponse(
-            results=filtered[: request.limit],
-            total=len(filtered),
-            query=response.query,
-        )
-
-    return response
-
-
-async def _execute_similar(
-    request: UnifiedSearchRequest, tenant_id: int
-) -> SearchResponse:
-    """Delegate unified request to similar artifacts service function."""
-    return await search_service.similar_artifacts(
-        tenant_id=tenant_id,
-        artifact_id=request.similar_to,
-        embedding_type=request.embedding_type,
-        limit=request.limit,
-        offset=request.offset,
-        artifact_types=request.artifact_types,
-        metadata_filters=request.metadata_filters,
-        scope_artifact_id=request.scope_artifact_id,
-    )
-
-
-# =============================================================================
 # Helper Functions
 # =============================================================================
 
@@ -376,23 +244,8 @@ def _parse_metadata_filters(
 async def _resolve_graph_scope(
     scope: GraphScope,
     tenant_id: int,
-) -> set[str] | None:
-    """Resolve a GraphScope into a set of artifact ID strings.
-
-    Calls graph_engine.traverse() and returns the set of artifact UUIDs
-    (as strings) that fall within the graph scope. Returns None on error
-    after raising the appropriate HTTP exception.
-
-    Args:
-        scope: The GraphScope configuration.
-        tenant_id: Tenant ID for graph isolation.
-
-    Returns:
-        Set of artifact UUID strings within the scope.
-
-    Raises:
-        HTTPException: On graph engine errors (422, 504, 404).
-    """
+) -> set[UUID]:
+    """Return the IDs reached from the root, or raise a graph-specific HTTP error."""
     try:
         results = await graph_engine.traverse(
             tenant_id=tenant_id,
@@ -431,7 +284,7 @@ async def _resolve_graph_scope(
             },
         ) from exc
 
-    return {str(r.artifact_id) for r in results}
+    return {r.artifact_id for r in results}
 
 
 # ============================================================================
@@ -475,51 +328,63 @@ async def unified_search(
 
     The response includes a `strategy` field indicating which ranking strategy was used.
     """
-    # Handle graph_scope: traverse first, then filter search to traversal set
-    graph_artifact_ids: set[str] | None = None
-    if request.graph_scope is not None:
-        graph_artifact_ids = await _resolve_graph_scope(
-            request.graph_scope, x_tenant_id
-        )
-        if not graph_artifact_ids:
-            # Empty traversal → empty search results
-            return SearchResponse(
-                results=[],
-                total=0,
-                query=request.query or "",
-                strategy=_infer_search_strategy(request),
-            )
-    elif request.scope_artifact_id is not None:
-        # Backward compat: convert scope_artifact_id to graph_scope internally (D2)
-        compat_scope = GraphScope(
-            root_artifact_id=request.scope_artifact_id,
-            max_depth=1,
-            direction="both",
-        )
-        graph_artifact_ids = await _resolve_graph_scope(compat_scope, x_tenant_id)
-        # Clear scope_artifact_id so downstream doesn't also apply CTE scoping
-        request = request.model_copy(update={"scope_artifact_id": None})
-
     strategy = _infer_search_strategy(request)
+    scope = request.graph_scope
+    if request.scope_artifact_id is not None:
+        scope = GraphScope(
+            root_artifact_id=request.scope_artifact_id, max_depth=1, direction="both"
+        )
+    eligible_ids = None
+    if scope is not None:
+        eligible_ids = await _resolve_graph_scope(scope, x_tenant_id)
+    if request.related_to is not None:
+        related_ids = await search_service.get_related_artifact_ids(
+            x_tenant_id,
+            request.related_to,
+            request.relation_type,
+            request.relation_direction,
+        )
+        eligible_ids = (
+            related_ids if eligible_ids is None else eligible_ids & related_ids
+        )
 
+    filters = dict(
+        tenant_id=x_tenant_id,
+        artifact_types=request.artifact_types,
+        limit=request.limit,
+        offset=request.offset,
+        metadata_filters=request.metadata_filters,
+        eligible_ids=eligible_ids,
+    )
     try:
         if strategy == SearchStrategy.FULLTEXT:
-            response = await _execute_fulltext(request, x_tenant_id)
+            response = await search_service.fulltext_search(
+                query=request.query, **filters
+            )
         elif strategy == SearchStrategy.SEMANTIC:
-            response = await _execute_semantic(request, x_tenant_id)
+            response = await search_service.semantic_search(
+                query_vector=request.query_vector,
+                embedding_type=request.embedding_type,
+                similarity_threshold=request.similarity_threshold,
+                **filters,
+            )
         elif strategy == SearchStrategy.HYBRID:
-            response = await _execute_hybrid(request, x_tenant_id)
-        elif strategy == SearchStrategy.SIMILAR:
-            response = await _execute_similar(request, x_tenant_id)
+            response = await search_service.hybrid_search(
+                query=request.query,
+                query_vector=request.query_vector,
+                embedding_type=request.embedding_type,
+                rrf_k=request.rrf_k,
+                semantic_weight=request.semantic_weight,
+                **filters,
+            )
+        else:
+            response = await search_service.similar_artifacts(
+                artifact_id=request.similar_to,
+                embedding_type=request.embedding_type,
+                **filters,
+            )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-
-    # Post-filter by graph scope artifact IDs if resolved
-    if graph_artifact_ids is not None:
-        response.results = [
-            r for r in response.results if str(r.artifact.id) in graph_artifact_ids
-        ]
-        response.total = len(response.results)
 
     response.strategy = strategy
     return response

@@ -70,8 +70,20 @@ jobs:
       - name: Run unit tests
         run: .venv/bin/pytest tests/unit -v
 
-      # Integration tests require full stack (AGE, pgvector, migrations, running API).
-      # Run locally with: docker compose up && pytest tests/integration -v
+      - name: Verify scoped and unified search on a fresh database
+        env:
+          POSTGRES_PASSWORD: mimir_ci_disposable_db
+        run: |
+          docker compose build api
+          docker compose up --no-build --wait --wait-timeout 180
+          .venv/bin/pytest tests/integration/test_graph_scoped_search.py tests/integration/test_unified_search.py -q
+
+      - name: Verify citations survive an ordinary correction
+        env:
+          MIMIR_BASE_URL: http://localhost:38000
+        run: |
+          uv pip install ../clients/python
+          .venv/bin/pytest ../clients/python/tests/integration/test_ordinary_correction.py -q
 
   build:
     name: Build Docker Image

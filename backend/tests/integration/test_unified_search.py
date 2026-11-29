@@ -302,6 +302,32 @@ class TestUnifiedSearchValidation:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("strategy", ["semantic", "hybrid", "similar"])
+def test_graph_scope_precedes_vector_pagination(test_data, strategy):
+    artifacts = test_data["artifacts"]
+    eligible_id = artifacts["javascript"]["id"]
+    body = {"embedding_type": test_data["embedding_type"], "limit": 1}
+    if strategy == "similar":
+        body["similar_to"] = artifacts["python"]["id"]
+    else:
+        body["query_vector"] = test_data["vectors"]["python"]
+    if strategy == "hybrid":
+        body["query"] = "programming"
+
+    def search(**changes):
+        return _search_with_tenant(test_data["tenant_id"], {**body, **changes}).json()
+
+    assert search()["results"][0]["artifact"]["id"] != eligible_id
+    # The isolated JavaScript artifact is the only member of its graph scope.
+    scope = {"root_artifact_id": eligible_id, "max_depth": 1}
+    first = search(graph_scope=scope)
+    assert [r["artifact"]["id"] for r in first["results"]] == [eligible_id]
+    assert first["total"] == 1
+    second = search(graph_scope=scope, offset=1)
+    assert second["results"] == []
+    assert second["total"] == 1
+
+
 class TestUnifiedFulltextSearch:
     """Test fulltext search through POST /search."""
 
