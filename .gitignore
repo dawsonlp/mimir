@@ -68,6 +68,7 @@ docs/_build/
 Thumbs.db
 
 # Project specific
+/.trash/
 postgres_data/
 # Exclude lock files during development (Section 7.1 - lock for QA/Production only)
 poetry.lock

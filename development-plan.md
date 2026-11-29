@@ -1,0 +1,66 @@
+# Mímir development plan
+
+**Vision.** An agent can ask “What is the best current picture of reality, and why?” and “What evidence would I have had if I had asked earlier?” Mímir makes the recorded evidence available to that agent and to a person inspecting its answer. The semantic layer draws the conclusion and explains how far the evidence supports it.
+
+This is the current plan for the `dev` checkout with the scoped-search fix in `858f363`. The owner has confirmed the boundary below. The broader requirements, operating targets, and implementation choices still need review. [Requirements](specifications/requirements.md) · [Architecture](docs/architecture.md)
+
+## The boundary the implementation must preserve
+
+Mímir owns artifact identity, passage locations, directed typed relations, provenance, and retrieval under a stated scope. A passage's parent and offsets locate its words. A `supports` relation records an assertion of support. A `supersedes` relation runs from the replacement to its predecessor and records the author's assertion that one replaces the other. The two decisions keep distinct IDs. Support belongs to the decision it was recorded against.
+
+The semantic layer decides which assertions to rely on, what conflicts remain, and what would justify an answer. It may record a replacement with no justification, add a supporting passage later, or record why an earlier supporting statement was superseded. Each is an independent assertion. Mímir must let the caller distinguish “no support recorded in this view” from “the requested view could not be retrieved completely.” [Data model](docs/data-model.md) · [Relation writes](backend/src/mimir/services/relation_service.py)
+
+## Starting point
+
+| Status | Evidence and consequence for development |
+| --- | --- |
+| Present in v5.5.1 | PostgreSQL stores artifacts, relations, embeddings, and provenance. AGE projects the per-tenant graph. Search supports text, vectors, similar artifacts, and text/vector fusion with graph scoping. Context returns relation paths. Writes to artifacts, relations, and embeddings create outbox entries in the same transaction. Retain these mechanisms and exercise them through their public interfaces. [Migrations](backend/migrations/versions/) · [Change stream](docs/change-events.md) |
+| Verified locally at the scoped-search milestone | Unified search now applies graph and relation eligibility before paging. In the two-passage regression, the only supporting passage appears at limits one and two. The next page is empty and total remains one. A separate client test followed both decisions' citations when both had support. Local runs recorded 163 backend unit tests, 48 search integration tests, and 64 Python client tests passing. The CI workflow includes the live cases. Hosted CI and upgrade verification remain pending. [Scoped search regression](backend/tests/integration/test_graph_scoped_search.py) · [Correction test](clients/python/tests/integration/test_ordinary_correction.py) · [CI](.github/workflows/ci.yaml) |
+| Missing for historical retrieval | Records and relations carry creation times. Context traverses the graph before applying a date hint to returned artifacts. An edge recorded today can therefore connect two older artifacts in a result intended to describe yesterday. Stage 1 needs a recording cutoff that governs every path and every result derived from it. [Graph projection](backend/migrations/versions/006_age_graph_projection.up.sql) · [Context retrieval](backend/src/mimir/services/context_service.py) |
+
+## Stage 1 — Establish a correct, recoverable foundation
+
+### 1. Prove what the caller can observe now and at an earlier date
+
+Extend the existing correction fixture first. Keep the original notice text, the Monday passage at `[0, 28)`, and the Friday proposal at `[29, 72)`. Both passages belong to the notice. Only Monday's passage supports the original decision. Give the notice, passages, decisions, and relations known identities so that a test can assert precisely which evidence was available.
+
+| When recorded | Change to the graph | Expected evidence at that point |
+| --- | --- | --- |
+| April 1 | The Monday decision and its supporting passage are recorded. | The caller can follow the support relation and resolve the exact words in the notice. |
+| April 3 | The Tuesday decision supersedes Monday. The writer supplies no justification. | The caller sees both decisions and the replacement relation. Monday retains its support. A complete lookup of Tuesday's supporting relations returns none. |
+| April 5 | A passage supporting Tuesday and its relation are added. | A current lookup resolves Tuesday's citation. An April 4 lookup still exposes the replacement with no recorded support. The new passage needs no link to the old one. |
+
+Add the decisive edge case separately. Create both endpoints before the cutoff and their relation afterward. A current traversal may use that edge. An earlier traversal must exclude it, including any downstream hit reachable only through it. Check source resolution, paths, counts, and pagination. In combined retrieval, a vector recorded later must also be unable to introduce or promote an earlier hit.
+
+Agree on the observable cutoff contract before choosing storage or API changes. Test a transaction that begins before the cutoff and becomes visible afterward. The existing creation defaults use PostgreSQL `now()`; a row timestamp alone does not demonstrate what a concurrent reader could have seen. Exercise the agreed behavior through search, context, and citation reads. Use the supported Python client for the agent and a separate API read for the person following the citation. [Artifact schema](backend/migrations/versions/002_artifact.up.sql) · [Relation schema](backend/migrations/versions/003_relation.up.sql)
+
+### 2. Protect the integrity of the evidence
+
+Audit existing data for cross-tenant parent, endpoint, and embedding references before tightening constraints. Exercise writes and reads with two tenants. Expose caller-supplied artifact identity and passage offsets through both Python clients. Test lost acknowledgements, concurrent retries, conflicting payloads under one ID, and interrupted multi-record imports. Compare artifacts, vectors, provenance, and outbox entries after each case. The caller must be able to recover a committed identity or identify the unfinished work. [Python clients](clients/python/src/mimir_client/) · [Artifact writes](backend/src/mimir/services/artifact_service.py)
+
+Agree with the owner on permitted access across scopes, circumstances requiring removal or repair, and what a historical reader can see after such removal. Agree on availability, recovery time, and allowable data loss for the intended installation. Keep those decisions explicit before migrations or release commitments.
+
+### 3. Make retrieval results explainable and repeatable
+
+Use a small corpus with fixed vectors, expected IDs and spans, and a higher-ranking distractor outside the requested graph. Carry the scoped-page regression forward. Compare text, vector, graph, and combined retrieval against known eligible records. Cover ties, offsets beyond the first page, selective scopes, and totals for bounded fusion and similar-artifact searches. Check declared vector metrics against exact reference rankings. Specify what a caller sees when graph or vector retrieval is unavailable, including whether any partial answer is permitted. An unavailable scope must never silently widen a query. [Ranking service](backend/src/mimir/services/search_service.py) · [Search contract](backend/src/mimir/schemas/search.py)
+
+Expose enough retrieval evidence for the caller to inspect a passage, its path, and the contributions that explain its inclusion. Make context hints accurately report relevance filtering and estimated token use. Move the validation tool from its private client and deprecated search call onto the supported client. Run deterministic cases on a fresh installation and an upgrade from the supported baseline. Record corpus size, exact rankings, rows transferred, and latency for comparison in Stage 2. [Context service](backend/src/mimir/services/context_service.py) · [Validation scenarios](tools/validation-scenarios/)
+
+### 4. Demonstrate recovery before releasing the foundation
+
+Restart after acknowledged writes, restore a backup into a fresh instance, and rebuild the graph. Compare IDs, hashes, relation endpoints, vectors, provenance, citations, and current and historical retrieval with the pre-failure record. Measure elapsed time and account for acknowledged writes against the agreed targets.
+
+Exercise the Kafka publisher through an outage, retry, and duplicate delivery. For retained-outbox replay, hold an early transaction open, commit a later sequence, let the consumer checkpoint, then commit the earlier transaction and resume consumption. Compare its rebuilt projection with all committed fixture IDs. Record the versions, configuration, recovery procedure, and observed results. [Graph rebuild](backend/migrations/versions/006_age_graph_projection.up.sql) · [Delivery and replay contract](docs/change-events.md)
+
+**Stage 1 exit.** A maintainer can repeat installation, upgrade, restore, and replay within the agreed operating limits. An agent can retry a write, retrieve the scoped evidence now and at a cutoff, and identify incomplete retrieval. A person can resolve the same citation under the same scope. Publish the evidence, supported range, and limitations with the foundation release.
+
+## Stage 2 — Extend usefulness and reduce cost on a real collection
+
+| Increment | Work and acceptance evidence |
+| --- | --- |
+| 1. Refresh one collection | Choose a collection its owner needs to query. Bring one existing importer through the supported client. Both scripts currently default to `/api/v1` while the API mounts routes at the root. Verify one source first. Then import twice, interrupt and resume, and change one source. Check identities, offsets, counts, provenance, citations, time to searchable content, and embedding calls for changed and unchanged passages. [File importer](scripts/ingest_file.py) · [ChatGPT importer](scripts/ingest_chatgpt.py) |
+| 2. Measure evidence retrieval | Have the owner select representative questions, supporting passages, and plausible distractors. On held-back questions, compare how often each retrieval mode finds the support in the first results and whether each citation resolves. Inspect misses by question type. The semantic consumer assesses the answer drawn from that evidence. |
+| 3. Improve efficiency | Profile before changing ranking, paging, or import batching. Semantic search currently fetches full candidate records for sorting in Python. Evaluate database-side ranking and fetching full content for selected hits. Compare query plans, rows and bytes transferred, p50/p95 latency, throughput, and retrieval quality at recorded sizes, concurrency, and graph selectivity. |
+| 4. Extend browsing where it helps | Observe a reader following an agent's citation through the passage, parent, and relation. Use task completion and time to decide whether deeper graph navigation, visualization, or ChatUI work earns its place. |
+
+**First Stage 2 milestone.** After refreshing the collection, an agent can answer a real question with evidence a person can still inspect. Compare each increment with the foundation baseline and rerun the Stage 1 suite before shipping it.
