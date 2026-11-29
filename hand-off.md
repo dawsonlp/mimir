@@ -2,7 +2,7 @@
 
 Reviewed November 27, 2026 on `dev` at `334f6cb`, one documentation commit after `v5.5.1`. The backend and Python client both declare version 5.5.1.
 
-The November 27 review identified a graph-scoped pagination defect. Commit `858f363` contains the locally verified fix. The next retrieval work covers a replacement decision without recorded support and a historical traversal across a relation recorded after the requested cutoff. The [current development plan](development-plan.md) gives the acceptance cases and release gates.
+The November 27 review identified a graph-scoped pagination defect. Commit `858f363` contains the locally verified fix. The live Python client suite now covers a replacement decision without recorded support and a later explicit support relation. Historical traversal across a late relation is still outstanding. The [current development plan](development-plan.md) gives the acceptance cases and release gates.
 
 ## Product intent and decisions still open
 

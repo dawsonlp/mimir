@@ -6,7 +6,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from mimir_client import MimirSyncClient
+from mimir_client import MimirClient, MimirConflictError, MimirSyncClient
 
 
 @pytest.fixture
@@ -32,40 +32,56 @@ def correction_tenant():
 def test_each_decision_keeps_its_own_supporting_passage(correction_tenant):
     agent, reader = correction_tenant
 
-    def record_decision(day, notice_text):
-        sentence = f"The archive opens on {day}."
-        notice = agent.create_artifact("document", content=notice_text)
-        start = notice_text.index(sentence)
-        # The current client reads offsets but only the HTTP API accepts them on create.
-        response = reader.post(
-            "/artifacts",
-            json={
-                "artifact_type": "chunk",
-                "parent_artifact_id": str(notice.id),
-                "content": sentence,
-                "start_offset": start,
-                "end_offset": start + len(sentence),
-            },
+    def record_passage(notice, sentence):
+        start = notice.content.index(sentence)
+        passage_id = uuid4()
+        passage = agent.create_artifact(
+            "chunk",
+            artifact_id=passage_id,
+            parent_artifact_id=notice.id,
+            content=sentence,
+            start_offset=start,
+            end_offset=start + len(sentence),
+            position_metadata={},
         )
-        response.raise_for_status()
-        passage = agent.get_artifact(response.json()["id"])
-        decision = agent.create_artifact("decision", content=f"Open on {day}.")
-        agent.create_relation(passage.id, decision.id, "supports")
-        return decision, passage, notice
+        assert passage.id == passage_id
+        assert passage.position_metadata == {}
+        return passage
 
-    original = record_decision(
-        "Monday",
-        "The archive opens on Monday.\nThe archive opening on Friday was proposed.",
-    )
-    corrected = record_decision("Tuesday", "Correction: The archive opens on Tuesday.")
-    old_decision, new_decision = original[0], corrected[0]
-    agent.create_relation(new_decision.id, old_decision.id, "supersedes")
+    def support(decision):
+        return agent.list_relations(target_id=decision.id, relation_type="supports")
 
-    successors = agent.list_relations(
-        relation_type="supersedes", target_id=old_decision.id
+    monday = "The archive opens on Monday."
+    friday = "The archive opening on Friday was proposed."
+    original_notice = agent.create_artifact("document", content=f"{monday}\n{friday}")
+    original_passage = record_passage(original_notice, monday)
+    record_passage(original_notice, friday)
+    original = agent.create_artifact("decision", content="Open on Monday.")
+    original_support = agent.create_relation(
+        original_passage.id, original.id, "supports"
     )
-    assert [r.source_id for r in successors.items] == [new_decision.id]
-    for decision, passage, notice in [original, corrected]:
+
+    replacement = agent.create_artifact("decision", content="Open on Tuesday.")
+    supersedes = agent.create_relation(replacement.id, original.id, "supersedes")
+    successors = agent.list_relations(relation_type="supersedes", target_id=original.id)
+    assert [(r.id, r.source_id) for r in successors.items] == [
+        (supersedes.id, replacement.id)
+    ]
+    assert [r.id for r in support(original).items] == [original_support.id]
+    absent = support(replacement)
+    assert absent.items == [] and absent.total == 0
+
+    tuesday = "The archive opens on Tuesday."
+    later_notice = agent.create_artifact("document", content=f"Correction: {tuesday}")
+    later_passage = record_passage(later_notice, tuesday)
+    # Having the passage and decision in the store still supplies no support edge.
+    assert support(replacement).total == 0
+    later_support = agent.create_relation(later_passage.id, replacement.id, "supports")
+    assert [r.id for r in support(replacement).items] == [later_support.id]
+    for decision, passage, notice in [
+        (original, original_passage, original_notice),
+        (replacement, later_passage, later_notice),
+    ]:
         assert agent.get_artifact(decision.id).content == decision.content
         result = agent.search(
             query="archive",
@@ -74,6 +90,7 @@ def test_each_decision_keeps_its_own_supporting_passage(correction_tenant):
             relation_type="supports",
             relation_direction="incoming",
         )
+        assert result.total == 1
         assert [hit.artifact.id for hit in result.results] == [passage.id]
         citation = result.results[0].artifact
         response = reader.get(f"/artifacts/{citation.parent_artifact_id}")
@@ -84,3 +101,41 @@ def test_each_decision_keeps_its_own_supporting_passage(correction_tenant):
             source["content"][citation.start_offset : citation.end_offset]
             == passage.content
         )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_passage_after_retry(correction_tenant):
+    writer, reader = correction_tenant
+    notice = writer.create_artifact("document", content="Open on Monday.")
+    passage_id = uuid4()
+    fields = dict(
+        artifact_id=str(passage_id),
+        parent_artifact_id=notice.id,
+        start_offset=0,
+        end_offset=4,
+        position_metadata={"page": 1},
+    )
+    async with MimirClient(str(reader.base_url), tenant=writer.tenant) as client:
+        # Ignore the creation response, as a caller that lost its acknowledgement would.
+        await client.create_artifact("chunk", content="Open", **fields)
+        with pytest.raises(MimirConflictError):
+            await client.create_artifact("chunk", content="Open", **fields)
+        with pytest.raises(MimirConflictError):
+            await client.create_artifact("chunk", content="Shut", **fields)
+        stored = await client.get_artifact(passage_id)
+        assert (stored.id, stored.parent_artifact_id, stored.content) == (
+            passage_id,
+            notice.id,
+            "Open",
+        )
+        assert (stored.start_offset, stored.end_offset, stored.position_metadata) == (
+            0,
+            4,
+            {"page": 1},
+        )
+        events = await client.list_provenance(
+            entity_type="artifact", entity_id=passage_id
+        )
+        assert [(e.entity_id, e.action) for e in events.items] == [
+            (passage_id, "create")
+        ]

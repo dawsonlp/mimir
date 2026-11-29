@@ -407,22 +407,38 @@ class MimirSyncClient:
         self,
         artifact_type: str,
         *,
+        artifact_id: UUID | str | None = None,
         title: str | None = None,
         content: str | None = None,
         parent_artifact_id: UUID | str | None = None,
+        start_offset: int | None = None,
+        end_offset: int | None = None,
+        position_metadata: dict | None = None,
         source: str | None = None,
         source_system: str | None = None,
         external_id: str | None = None,
         metadata: dict | None = None,
     ) -> Artifact:
-        """Create an artifact."""
+        """Create an artifact, optionally using a caller-owned UUID and source span.
+
+        Retrying an existing UUID raises MimirConflictError. Fetch that UUID
+        within the same tenant to compare its stored fields with the intended write.
+        """
         body: dict = {"artifact_type": artifact_type}
+        if artifact_id is not None:
+            body["id"] = str(artifact_id)
         if title is not None:
             body["title"] = title
         if content is not None:
             body["content"] = content
         if parent_artifact_id is not None:
             body["parent_artifact_id"] = str(parent_artifact_id)
+        if start_offset is not None:
+            body["start_offset"] = start_offset
+        if end_offset is not None:
+            body["end_offset"] = end_offset
+        if position_metadata is not None:
+            body["position_metadata"] = position_metadata
         if source is not None:
             body["source"] = source
         if source_system is not None:

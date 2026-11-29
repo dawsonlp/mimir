@@ -76,7 +76,9 @@ async def create_artifact(
                     str(data.parent_artifact_id) if data.parent_artifact_id else None,
                     data.start_offset,
                     data.end_offset,
-                    Json(data.position_metadata) if data.position_metadata else None,
+                    Json(data.position_metadata)
+                    if data.position_metadata is not None
+                    else None,
                     data.title,
                     data.content,
                     content_hash,
