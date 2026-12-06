@@ -13,14 +13,15 @@ V2 Changes:
 
 from uuid import UUID
 
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Response
+from pydantic import AwareDatetime
 
 from mimir.schemas.artifact import (
     ArtifactCreate,
     ArtifactListResponse,
     ArtifactResponse,
 )
-from mimir.services import artifact_service
+from mimir.services import artifact_service, graph_history
 
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])
 
@@ -122,12 +123,25 @@ async def list_artifacts(
 @router.get("/{artifact_id}", response_model=ArtifactResponse)
 async def get_artifact(
     artifact_id: UUID,
+    response: Response,
     x_tenant_id: int = Header(..., alias="X-Tenant-ID"),
+    as_of: AwareDatetime | None = Query(
+        None, description="Historical graph recording cutoff"
+    ),
 ) -> ArtifactResponse:
-    """Get artifact by UUID."""
-    result = await artifact_service.get_artifact(artifact_id, x_tenant_id)
+    """Get an artifact, optionally from a witnessed historical graph."""
+    if as_of is None:
+        result = await artifact_service.get_artifact(artifact_id, x_tenant_id)
+    else:
+        async with graph_history.view(x_tenant_id, as_of) as (conn, revision):
+            records = await graph_history.artifacts(
+                conn, x_tenant_id, revision, [artifact_id]
+            )
+            result = records.get(artifact_id)
     if not result:
         raise HTTPException(status_code=404, detail="Artifact not found")
+    if as_of is not None:
+        response.headers["Mimir-As-Of"] = as_of.isoformat()
     return result
 
 

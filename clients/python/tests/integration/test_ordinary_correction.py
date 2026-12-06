@@ -139,3 +139,28 @@ async def test_reconcile_passage_after_retry(correction_tenant):
         assert [(e.entity_id, e.action) for e in events.items] == [
             (passage_id, "create")
         ]
+
+
+@pytest.mark.asyncio
+async def test_clients_read_same_historical_decision(correction_tenant):
+    agent, reader = correction_tenant
+    original = agent.create_artifact("decision", content="Open on Monday.")
+    before = agent.observe_graph()
+    replacement = agent.create_artifact("decision", content="Open on Tuesday.")
+    agent.create_relation(replacement.id, original.id, "supersedes")
+    async with MimirClient(str(reader.base_url), tenant=agent.tenant) as client:
+        after = await client.observe_graph()
+        for instant, ids in [(before, []), (after, [replacement.id])]:
+            context = agent.get_context(
+                original.id, policy="direct_relations", as_of=instant
+            )
+            assert [item.artifact.id for item in context.context] == ids
+            assert (
+                await client.get_context(
+                    original.id, policy="direct_relations", as_of=instant
+                )
+                == context
+            )
+            assert await client.get_artifact(
+                original.id, as_of=instant
+            ) == agent.get_artifact(original.id, as_of=instant)

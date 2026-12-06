@@ -9,14 +9,15 @@ All context assembly logic lives in the service layer.
 
 from uuid import UUID
 
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Response
+from pydantic import AwareDatetime
 
 from mimir.schemas.context import (
     ContextHints,
     ContextPolicy,
     ContextResponse,
 )
-from mimir.services import context_service
+from mimir.services import context_service, graph_history
 
 router = APIRouter(prefix="/context", tags=["context"])
 
@@ -30,6 +31,14 @@ def _parse_types(types_param: str | None) -> list[str] | None:
     return types if types else None
 
 
+@router.post("/history/observations")
+async def observe_graph(
+    x_tenant_id: int = Header(..., alias="X-Tenant-ID"),
+) -> dict[str, AwareDatetime]:
+    """Observe the current tenant graph at an instant on the database clock."""
+    return {"as_of": await graph_history.observe(x_tenant_id)}
+
+
 @router.post(
     "/{artifact_id}",
     response_model=ContextResponse,
@@ -38,6 +47,7 @@ def _parse_types(types_param: str | None) -> list[str] | None:
 )
 async def get_context(
     artifact_id: UUID,
+    response: Response,
     x_tenant_id: int = Header(..., alias="X-Tenant-ID"),
     policy: ContextPolicy = Query(
         ContextPolicy.DERIVED_LINEAGE,
@@ -60,6 +70,9 @@ async def get_context(
     include_content: bool = Query(
         True,
         description="Include artifact content in response",
+    ),
+    as_of: AwareDatetime | None = Query(
+        None, description="Historical graph recording cutoff"
     ),
     hints: ContextHints | None = None,
 ) -> ContextResponse:
@@ -105,6 +118,7 @@ async def get_context(
         types=parsed_types,
         include_content=include_content,
         hints=hints,
+        as_of=as_of,
     )
 
     if result is None:
@@ -113,4 +127,6 @@ async def get_context(
             detail=f"Artifact {artifact_id} not found",
         )
 
+    if as_of is not None:
+        response.headers["Mimir-As-Of"] = as_of.isoformat()
     return result

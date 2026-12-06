@@ -30,7 +30,8 @@ from mimir.schemas.context import (
     TemporalHint,
     TemporalMode,
 )
-from mimir.services import artifact_service, graph_engine
+from mimir.schemas.graph import TraversalResult
+from mimir.services import artifact_service, graph_engine, graph_history
 
 SCHEMA_NAME = "mimirdata"
 
@@ -72,6 +73,7 @@ async def get_context(
     types: list[str] | None = None,
     include_content: bool = True,
     hints: ContextHints | None = None,
+    as_of: datetime | None = None,
 ) -> ContextResponse | None:
     """Retrieve an artifact with its context according to the specified policy.
 
@@ -87,11 +89,6 @@ async def get_context(
     Returns:
         ContextResponse with primary artifact and context, or None if not found
     """
-    # Fetch primary artifact
-    primary = await artifact_service.get_artifact(artifact_id, tenant_id)
-    if not primary:
-        return None
-
     # Get policy configuration
     config = POLICY_CONFIG[policy]
     effective_depth = config["max_depth"] if config["max_depth"] is not None else depth
@@ -101,16 +98,39 @@ async def get_context(
     if hints and hints.exclusions:
         exclusions = set(hints.exclusions)
 
-    # Perform graph traversal via graph engine (replaces Python BFS)
-    context_artifacts = await _traverse_graph(
-        tenant_id=tenant_id,
-        start_id=artifact_id,
-        relation_types=config["relation_types"],
-        direction=config["direction"],
-        max_depth=effective_depth,
-        artifact_types=types,
-        exclusions=exclusions,
-    )
+    if as_of is None:
+        primary = await artifact_service.get_artifact(artifact_id, tenant_id)
+        if not primary:
+            return None
+        context_artifacts = await _traverse_graph(
+            tenant_id=tenant_id,
+            start_id=artifact_id,
+            relation_types=config["relation_types"],
+            direction=config["direction"],
+            max_depth=effective_depth,
+            artifact_types=types,
+            exclusions=exclusions,
+        )
+    else:
+        async with graph_history.view(tenant_id, as_of) as (conn, revision):
+            primary = (
+                await graph_history.artifacts(conn, tenant_id, revision, [artifact_id])
+            ).get(artifact_id)
+            if primary is None:
+                return None
+            paths = await graph_history.traverse(
+                conn,
+                tenant_id,
+                revision,
+                artifact_id,
+                effective_depth,
+                config["relation_types"],
+            )
+            paths = [path for path in paths if path.artifact_id not in exclusions]
+            related = await graph_history.artifacts(
+                conn, tenant_id, revision, [path.artifact_id for path in paths]
+            )
+            context_artifacts = _assemble_context(paths, related, types)
 
     # Apply hints pipeline (if hints provided)
     hints_applied = ContextHintsApplied()
@@ -121,6 +141,7 @@ async def get_context(
             context_artifacts=context_artifacts,
             hints=hints,
             tenant_id=tenant_id,
+            as_of=as_of,
         )
 
     # Optionally strip content
@@ -199,6 +220,14 @@ async def _traverse_graph(
     # Build lookup for fetched artifacts
     artifacts_by_id = {a.id: a for a in artifacts_response.items}
 
+    return _assemble_context(traversal_results, artifacts_by_id, artifact_types)
+
+
+def _assemble_context(
+    traversal_results: list[TraversalResult],
+    artifacts_by_id: dict[UUID, ArtifactResponse],
+    artifact_types: list[str] | None,
+) -> list[ContextArtifact]:
     # Build context artifacts, filtering by type if requested
     context_artifacts: list[ContextArtifact] = []
     for result in traversal_results:
@@ -262,6 +291,7 @@ async def _apply_hints(
     context_artifacts: list[ContextArtifact],
     hints: ContextHints,
     tenant_id: int,
+    as_of: datetime | None = None,
 ) -> tuple[list[ContextArtifact], ContextHintsApplied, int]:
     """Apply hints pipeline to filter/transform context artifacts.
 
@@ -284,7 +314,7 @@ async def _apply_hints(
     if hints.temporal_focus:
         applied.temporal_filter_applied = True
         before_count = len(result)
-        result = _apply_temporal_filter(result, hints.temporal_focus)
+        result = _apply_temporal_filter(result, hints.temporal_focus, as_of)
         excluded_count += before_count - len(result)
 
     # 2. Query provided (enables relevance scoring placeholder)
@@ -313,10 +343,11 @@ async def _apply_hints(
 def _apply_temporal_filter(
     artifacts: list[ContextArtifact],
     temporal: TemporalHint,
+    as_of: datetime | None = None,
 ) -> list[ContextArtifact]:
     """Filter artifacts by temporal hint."""
 
-    now = datetime.now(UTC)
+    now = as_of or datetime.now(UTC)
 
     if temporal.mode == TemporalMode.RECENT:
         if temporal.days_back:

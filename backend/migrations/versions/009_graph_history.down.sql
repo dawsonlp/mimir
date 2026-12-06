@@ -1,0 +1,10 @@
+DROP TRIGGER IF EXISTS relation_history_truncate ON mimirdata.relation;
+DROP TRIGGER IF EXISTS artifact_history_truncate ON mimirdata.artifact;
+DROP FUNCTION IF EXISTS mimirdata.invalidate_truncated_graph();
+DROP TRIGGER relation_history ON mimirdata.relation;
+DROP TRIGGER artifact_history ON mimirdata.artifact;
+DROP FUNCTION mimirdata.stamp_graph_revision();
+DROP TABLE mimirdata.graph_observation;
+ALTER TABLE mimirdata.relation DROP COLUMN graph_revision;
+ALTER TABLE mimirdata.artifact DROP COLUMN graph_revision;
+ALTER TABLE mimirdata.tenant DROP COLUMN graph_revision, DROP COLUMN graph_history_floor;

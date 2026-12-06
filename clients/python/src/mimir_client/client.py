@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import warnings
+from datetime import datetime
 from uuid import UUID
 
 import httpx
@@ -439,9 +440,12 @@ class MimirClient:
         resp = await self._post("/artifacts", json=body)
         return Artifact.model_validate(resp.json())
 
-    async def get_artifact(self, artifact_id: UUID | str) -> Artifact:
+    async def get_artifact(self, artifact_id: UUID | str, *, as_of: datetime | None = None) -> Artifact:
         """Get an artifact by ID."""
-        resp = await self._get(f"/artifacts/{artifact_id}")
+        params = {"as_of": as_of.isoformat()} if as_of is not None else {}
+        resp = await self._get(f"/artifacts/{artifact_id}", params=params)
+        if as_of is not None and resp.headers.get("Mimir-As-Of") != as_of.isoformat():
+            raise MimirError("Server did not confirm the requested historical cutoff")
         return Artifact.model_validate(resp.json())
 
     async def list_artifacts(
@@ -782,30 +786,41 @@ class MimirClient:
 
     # ── Context / RAG Assembly ─────────────────────────────────────────
 
+    async def observe_graph(self) -> datetime:
+        """Record a graph observation and return its database timestamp."""
+        resp = await self._post("/context/history/observations")
+        return datetime.fromisoformat(resp.json()["as_of"])
+
     async def get_context(
         self,
         artifact_id: UUID | str,
         *,
         policy: str = "full_graph",
         max_depth: int | None = None,
+        as_of: datetime | None = None,
         max_tokens: int | None = None,
         include_embeddings: bool = False,
         embedding_type: str | None = None,
         preferences: dict | None = None,
     ) -> ContextResponse:
         """Retrieve assembled RAG context for an artifact."""
-        body: dict = {"policy": policy}
+        params: dict = {"policy": policy}
+        if as_of is not None:
+            params["as_of"] = as_of.isoformat()
+        body: dict = {}
         if max_depth is not None:
-            body["max_depth"] = max_depth
+            params["depth"] = max_depth
         if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+            body["token_budget"] = max_tokens
         if include_embeddings:
             body["include_embeddings"] = True
         if embedding_type is not None:
             body["embedding_type"] = embedding_type
         if preferences is not None:
             body["preferences"] = preferences
-        resp = await self._post(f"/context/{artifact_id}", json=body)
+        resp = await self._post(f"/context/{artifact_id}", params=params, json=body or None)
+        if as_of is not None and resp.headers.get("Mimir-As-Of") != as_of.isoformat():
+            raise MimirError("Server did not confirm the requested historical cutoff")
         return ContextResponse.model_validate(resp.json())
 
     # ── Provenance ─────────────────────────────────────────────────────
